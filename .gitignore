@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.pyc
+venv/
+tmp/
+
+# Build & Dist
+build/
+dist/
+*.spec
+
+# File Pesanti e Binari (DLL, EXE, SoundFonts)
+*.exe
+*.dll
+*.sf2
+*.zip
+*.mp4
+!assets/logo_loop.mp4 
+# (La riga sopra col punto esclamativo dice: ignora gli mp4 tranne il logo se vuoi tenerlo)
+
+# Log e Cache
+*.log

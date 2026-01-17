@@ -1,0 +1,109 @@
+import time
+import os
+import sys
+
+# ==================================================================================
+# 1. CONFIGURAZIONE DLL
+# ==================================================================================
+current_script = os.path.abspath(__file__) 
+project_root = os.path.dirname(os.path.dirname(os.path.dirname(current_script)))
+engine_dir = os.path.join(project_root, "engine")
+
+if os.path.exists(engine_dir):
+    try:
+        if hasattr(os, 'add_dll_directory'):
+            os.add_dll_directory(engine_dir)
+        os.environ['PATH'] = engine_dir + os.pathsep + os.environ['PATH']
+    except Exception as e:
+        print(f"[ENGINE WARN] Impossibile registrare DLL: {e}")
+
+# ==================================================================================
+# 2. IMPORT LIBRERIA
+# ==================================================================================
+try:
+    import fluidsynth
+except ImportError:
+    fluidsynth = None
+
+# ==================================================================================
+# 3. CLASSE MOTORE (CON INIZIALIZZAZIONE TOTALE)
+# ==================================================================================
+class FluidSynthEngine:
+    def __init__(self, soundfont_path=None):
+        self.fs = None
+        self.sf_id = -1
+        self.is_ready = False
+        self.engine_dir = engine_dir
+        
+        if soundfont_path:
+            self.sf2_path = soundfont_path
+        else:
+            self.sf2_path = os.path.join(self.engine_dir, "FluidR3_GM.sf2")
+
+        self.start_engine()
+
+    def start_engine(self):
+        if not fluidsynth: return
+        
+        try:
+            print("[ENGINE] Inizializzazione FluidSynth...")
+            self.fs = fluidsynth.Synth()
+            
+            # Usiamo dsound che sappiamo funzionare
+            self.fs.start(driver="dsound")
+            
+            # Gain alto
+            self.fs.setting('synth.gain', 1.2)
+            
+            # Carica SoundFont
+            if os.path.exists(self.sf2_path):
+                self.sf_id = self.fs.sfload(self.sf2_path)
+                print(f"[ENGINE] SoundFont caricato: {os.path.basename(self.sf2_path)}")
+                
+                # --- MODIFICA FONDAMENTALE: SVEGLIA TUTTI I 16 CANALI ---
+                print("[ENGINE] 🚀 Inizializzo tutti i 16 canali...")
+                for i in range(16):
+                    # Assegna Piano (Banco 0, Preset 0) a tutti
+                    self.fs.program_select(i, self.sf_id, 0, 0)
+                    # Volume al massimo (CC 7)
+                    self.fs.cc(i, 7, 127)
+                    # Espressione al massimo (CC 11)
+                    self.fs.cc(i, 11, 127)
+                
+                # Canale 9 (10 nella realtà) è la batteria, banco 128 solitamente
+                # Ma lasciamo GM standard per ora
+                print("[ENGINE] ✅ Canali pronti e volume al massimo.")
+                # --------------------------------------------------------
+                
+                self.is_ready = True
+            else:
+                print(f"[ENGINE ERROR] SoundFont non trovato.")
+            
+        except Exception as e:
+            print(f"[ENGINE CRASH] {e}")
+            self.is_ready = False
+
+    def note_on(self, channel, note, velocity):
+        if self.is_ready and self.fs:
+            self.fs.noteon(channel, note, velocity)
+
+    def note_off(self, channel, note):
+        if self.is_ready and self.fs:
+            self.fs.noteoff(channel, note)
+
+    def set_instrument(self, channel, bank, preset):
+        if self.is_ready and self.fs:
+            # Forziamo Bank 0 per compatibilità GM se non specificato diversamente
+            self.fs.program_select(channel, self.sf_id, bank, preset)
+
+    def stop_all(self):
+        if self.is_ready and self.fs:
+            for i in range(16):
+                self.fs.cc(i, 123, 0)
+
+    def cleanup(self):
+        if self.fs:
+            self.fs.delete()
+            self.fs = None
+            self.is_ready = False
+            print("[ENGINE] Motore spento.")
