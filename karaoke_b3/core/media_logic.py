@@ -1,11 +1,13 @@
 import subprocess
 import os
+import sys
 import uuid
 import threading
 import re
 import shutil
 import time
 import hashlib
+import traceback
 
 class MediaLogic:
     """
@@ -18,7 +20,12 @@ class MediaLogic:
 
     def __init__(self, main_window):
         self.mw = main_window
-        self.tmp_dir = os.path.expanduser("~/karaoke_clean/tmp")
+        
+        # --- FIX: CALCOLO DINAMICO DELLA CARTELLA PROGETTO ---
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        self.tmp_dir = os.path.join(base_dir, "tmp")
+        # -----------------------------------------------------
+        
         os.makedirs(self.tmp_dir, exist_ok=True)
         self._cleanup_tmp()
 
@@ -61,10 +68,10 @@ class MediaLogic:
     # ==========================================================
     # LOGICA DI RIPRODUZIONE - CORRETTA E PROTETTA
     # ==========================================================
-    def play_now_sync(self, path, auto_play=True):
+    def play_now_sync(self, path, auto_play=True, pitch=0): 
         """Il ponte tra la GUI e il Player MPV con protezione Ducking."""
         try:
-            print(f"[DEBUG MEDIA] Caricamento file nel player: {path}")
+            print(f"[DEBUG MEDIA] Caricamento file nel player: {path} | Pitch: {pitch}")
             self.mw._is_switching = True
             
             # Attivazione Ducking (abbassa la radio/musica di sottofondo)
@@ -73,7 +80,7 @@ class MediaLogic:
             
             self.mw.player.load_media(
                 path, 
-                pitch=0, 
+                pitch=pitch, 
                 start_paused=(not auto_play),
                 is_radio=False
             )
@@ -100,8 +107,16 @@ class MediaLogic:
         if index is None: return
         item = self.mw.playlist_data[index]
 
-        # PROTEZIONE MASTER: Salviamo la sorgente originale per evitare pitch-su-pitch
-        # Se cambiamo il pitch a un brano già nel diario, useremo sempre la sorgente pulita.
+        # --- AGGIUNTA FONDAMENTALE PER IL MIDI (MANTENUTA!) ---
+        if source.lower().endswith(('.mid', '.midi', '.kar')) and os.path.exists(source):
+            print(f"[MEDIA LOGIC] MIDI rilevato, bypass processing: {source}")
+            item["phase"] = "PLAYING"
+            item["progress"] = 100
+            self.mw.refresh_tree()
+            self.mw.play_file(source, pitch=pitch)
+            return
+        # -----------------------------------------
+
         if "original_source" not in item:
             item["original_source"] = source
 
@@ -121,14 +136,10 @@ class MediaLogic:
     def _worker(self, item, pitch):
         """Thread worker che gestisce la logica di cache e processing."""
         try:
-            # Usiamo sempre la sorgente originale (Master) per l'elaborazione
             source = item["original_source"]
-
-            # 1. GENERAZIONE ID CACHE UNIVERSALE
             cache_id = self._get_cache_id(source, pitch)
             cached_file = os.path.join(self.tmp_dir, f"cache_{cache_id}.mp4")
 
-            # 2. CONTROLLO CACHE (Se esiste già, carichiamo istantaneamente)
             if os.path.exists(cached_file):
                 print(f"[CACHE] Ripescaggio file pronto: {cache_id}")
                 item["path"] = cached_file
@@ -137,7 +148,6 @@ class MediaLogic:
                 self.mw.root.after(0, self.mw.refresh_tree)
                 return
 
-            # 3. RISOLUZIONE SORGENTE (Download se necessario)
             item["phase"] = "PREPARING"
             original = self._resolve_source(item, source)
             
@@ -147,7 +157,6 @@ class MediaLogic:
 
             if item.get("_stop"): return
 
-            # 4. CONTROLLO NECESSITÀ ENCODING
             is_mkv = original.lower().endswith(".mkv")
             needs_conversion = int(pitch) != 0 or is_mkv
 
@@ -158,23 +167,22 @@ class MediaLogic:
                 self.mw.root.after(0, self.mw.refresh_tree)
                 return
 
-            # 5. CASO ENCODING PITCH / CONVERSIONE
             item["phase"] = "ENCODING"
             item["progress"] = 0
             self.mw.root.after(0, self.mw.refresh_tree)
 
-            # Encoding veloce: Copia Video + Pitch Audio Master-Safe
             out = self._encode_with_progress(original, pitch, cached_file, item)
 
             if item.get("_stop"): return
             if not out or not os.path.exists(out):
-                raise RuntimeError("Encoding fallito")
+                raise RuntimeError("Encoding fallito: controlla i log.")
 
             item["path"] = out
             item["phase"] = "DONE"
             item["progress"] = 100
         except Exception as e:
-            print(f"[PROCESSOR ERROR] {e}")
+            print(f"[PROCESSOR ERROR] Causa esatta dell'errore:")
+            traceback.print_exc()
             item["phase"] = "ERROR"
             item["progress"] = 0
         finally:
@@ -182,7 +190,6 @@ class MediaLogic:
             self.mw.root.after(0, self.mw.refresh_tree)
 
     def stop_processing(self, item):
-        """Interrompe il processo di download o encoding corrente."""
         item["_stop"] = True
         proc = item.get("_proc")
         if proc:
@@ -200,13 +207,10 @@ class MediaLogic:
     # INTERNI: DOWNLOAD & ENCODE (SMART PERSISTENCE)
     # ==========================================================
     def _resolve_source(self, item, source):
-        """Gestisce il recupero della sorgente originale o il download."""
         if source.startswith("http"):
-            # Generiamo un ID basato sulla URL per la persistenza del download Master
             url_hash = hashlib.md5(source.encode()).hexdigest()[:12]
             dl_path = os.path.join(self.tmp_dir, f"dl_{url_hash}.mp4")
 
-            # Se il file scaricato esiste già, lo riutilizziamo come Master
             if os.path.exists(dl_path):
                 print(f"[CACHE] Download già presente per URL: {url_hash}")
                 return dl_path
@@ -221,45 +225,76 @@ class MediaLogic:
                 raise RuntimeError("Download fallito o interrotto")
         return source if os.path.exists(source) else None
 
-    def _download_with_progress(self, url, out_path, item):
-        """Esegue yt-dlp e cattura il progresso per la GUI senza finestre nere."""
+    def _download_with_progress(self, url, out_path, item, retry=True):
+        """Esegue yt-dlp con sistema di Auto-Aggiornamento (Compatibile Linux & Windows)."""
         cmd = [
             "yt-dlp", "-f", "bestvideo[height<=720]+bestaudio/best",
             "--merge-output-format", "mp4", "--newline",
+            "--no-playlist",   # <--- Protezione playlist attiva!
             "-o", out_path, url
         ]
         
-        # --- FIX FINESTRA NERA ---
+        # --- PROTEZIONE WINDOWS: Nasconde la finestra nera del prompt ---
         si = None
         if os.name == 'nt':
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        # -------------------------
 
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, startupinfo=si)
-        item["_proc"] = proc
-        final_path = None
-        rx = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
-        
-        for line in proc.stdout:
-            if item.get("_stop"): return None
-            m = rx.search(line)
-            if m: 
-                item["progress"] = int(float(m.group(1)))
-                self.mw.root.after(0, self.mw.refresh_tree)
-            if "Destination:" in line:
-                final_path = line.split("Destination:", 1)[1].strip()
-        
-        proc.wait()
-        
-        if not final_path or not os.path.exists(final_path):
-             if os.path.exists(out_path):
-                 final_path = out_path
-        
-        return final_path
+        try:
+            print(f"[DOWNLOAD] Avvio tentativo per: {url}")
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, startupinfo=si)
+            item["_proc"] = proc
+            final_path = None
+            rx = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+            
+            error_detected = False
+            for line in proc.stdout:
+                if item.get("_stop"): return None
+                
+                print(f"[yt-dlp] {line.strip()}")
+                
+                if "ERROR:" in line or "sign in to confirm" in line.lower():
+                    error_detected = True
+
+                m = rx.search(line)
+                if m: 
+                    item["progress"] = int(float(m.group(1)))
+                    self.mw.root.after(0, self.mw.refresh_tree)
+                
+                if "Destination:" in line:
+                    final_path = line.split("Destination:", 1)[1].strip()
+            
+            proc.wait()
+            
+            # --- LOGICA DI AUTO-RIPARAZIONE MULTI-PIATTAFORMA ---
+            if proc.returncode != 0 or error_detected:
+                if retry:
+                    print("[AUTO-FIX] Download fallito. Tento l'aggiornamento di yt-dlp...")
+                    item["phase"] = "UPDATING YTDL"
+                    self.mw.root.after(0, self.mw.refresh_tree)
+                    
+                    try:
+                        # sys.executable capisce da solo se sei su Win o Linux
+                        subprocess.run([sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"], check=True)
+                        print("[AUTO-FIX] Aggiornamento completato. Riprovo il download...")
+                        
+                        return self._download_with_progress(url, out_path, item, retry=False)
+                    except Exception as e:
+                        print(f"[AUTO-FIX] Errore durante l'aggiornamento: {e}")
+                
+                raise RuntimeError(f"yt-dlp ha restituito errore {proc.returncode}")
+            
+            if not final_path or not os.path.exists(final_path):
+                 if os.path.exists(out_path):
+                     final_path = out_path
+            
+            return final_path
+            
+        except FileNotFoundError:
+            print("[ERRORE GRAVE] Il modulo 'yt-dlp' non è stato trovato.")
+            return None
 
     def _encode_with_progress(self, src, pitch, out_path, item):
-        """Encoding ottimizzato senza finestre nere."""
         pitch_factor = 2 ** (float(pitch) / 12.0)
         
         cmd = [
@@ -273,32 +308,33 @@ class MediaLogic:
             "-progress", "pipe:1", "-nostats", out_path
         ]
         
-        # --- FIX FINESTRA NERA ---
         si = None
         if os.name == 'nt':
             si = subprocess.STARTUPINFO()
             si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        # -------------------------
-        
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, startupinfo=si)
-        item["_proc"] = proc
-        duration = self._get_duration(src)
-        
-        for line in proc.stdout:
-            if item.get("_stop"): return None
-            if line.startswith("out_time_ms=") and duration > 0:
-                try:
-                    ms = int(line.split("=")[1])
-                    sec = ms / 1_000_000
-                    item["progress"] = min(99, int((sec / duration) * 100))
-                    self.mw.root.after(0, self.mw.refresh_tree)
-                except: pass
-        
-        proc.wait()
-        return out_path if os.path.exists(out_path) else None
+
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, startupinfo=si)
+            item["_proc"] = proc
+            duration = self._get_duration(src)
+            
+            for line in proc.stdout:
+                if item.get("_stop"): return None
+                if line.startswith("out_time_ms=") and duration > 0:
+                    try:
+                        ms = int(line.split("=")[1])
+                        sec = ms / 1_000_000
+                        item["progress"] = min(99, int((sec / duration) * 100))
+                        self.mw.root.after(0, self.mw.refresh_tree)
+                    except: pass
+            
+            proc.wait()
+            return out_path if os.path.exists(out_path) else None
+        except FileNotFoundError:
+            print("[ERRORE GRAVE] 'ffmpeg' non è installato sul sistema Linux/Windows!")
+            return None
 
     def _get_duration(self, path):
-        """Ottiene la durata del file tramite ffprobe."""
         try:
             out = subprocess.check_output(
                 ["ffprobe", "-v", "error", "-show_entries", "format=duration",
@@ -309,13 +345,13 @@ class MediaLogic:
         except: return 0.0
 
     def save_current_to_local(self, index):
-        """Salvataggio manuale dalla playlist (non dal diario) all'archivio locale."""
         if index >= len(self.mw.playlist_data): return
         item = self.mw.playlist_data[index]
         if not item.get("path"): return
         
-        # Cartella di default per l'archivio rapido
-        save_dir = os.path.expanduser("~/karaoke_clean/Basi_karaoke")
+        base_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+        save_dir = os.path.join(base_dir, "Basi_karaoke")
+        
         os.makedirs(save_dir, exist_ok=True)
         
         dest = os.path.join(save_dir, f"{item['song']} ({item['pitch']:+}).mp4")

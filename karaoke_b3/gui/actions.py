@@ -77,6 +77,7 @@ class WindowActions:
     def handle_load_button(self):
         """Azione pulsante '+' per inserimento manuale o URL"""
         self.open_singer_popup()
+
     # ==========================================================
     # CORE: POPUP E CONFERMA DATI (CON PROTEZIONE AMD VAAPI)
     # ==========================================================
@@ -106,26 +107,45 @@ class WindowActions:
                 self.mw.refresh_tree()
                 return
 
-            # --- NUOVO INSERIMENTO (Dall'Archivio) ---
+            # --- NUOVO INSERIMENTO (Dall'Archivio o Browser) ---
             if mode == "karaoke":
-                # Tasto VERDE: Aggiungi alla playlist
+                # Tasto VERDE: Aggiungi alla playlist normalmente
                 self.mw.pl_logic.add_to_playlist(name, song, source, pitch)
             else:
                 # Tasto ARANCIONE/BLU: Piano Bar (Play Immediato)
                 
+                # --- SISTEMA DI PROTEZIONE "DEVIAZIONE INTELLIGENTE" ---
+                is_web = source.startswith("http")
+                needs_pitch = pitch != 0
+                
+                if is_web or needs_pitch:
+                    from tkinter import messagebox
+                    messagebox.showinfo("Elaborazione Richiesta", 
+                                      "I brani da YouTube o con cambio tonalità richiedono tempo.\n"
+                                      "Il brano è stato spostato in modo sicuro nella Playlist Cantanti!")
+                    # Lo deviamo automaticamente nella playlist dove ci sono le barre di progresso!
+                    self.mw.pl_logic.add_to_playlist(name, song, source, pitch)
+                    return
+                # --------------------------------------------------------
+
                 # --- MODIFICA MIDI: USA IL NUOVO MOTORE FLUIDSYNTH ---
                 if source.lower().endswith(('.mid', '.midi', '.kar')):
                     print(f"[PIANO BAR] Avvio MIDI Live (FluidSynth): {source} | Pitch: {pitch}")
-                    # Chiamiamo la nuova funzione 'play_file' che abbiamo creato in MainWindow
                     self.mw.play_file(source, singer_name=name, pitch=pitch)
                     return
                 # -----------------------------------------------------
 
-                # Play Standard (MP3/Video) con Scudo Anti-Bug AMD
+                # Play Standard Imediato (MP3/Video Locali a Pitch 0)
                 print(f"[SISTEMA] Play istantaneo: Attivazione scudo audio.")
+                self.mw.stop_karaoke_video(is_new_play=True, is_midi=False)
                 self.mw._is_switching = True
-                self.mw.media_logic.play_now_sync(source, auto_play=True)
-                self.mw.root.after(1500, self._reset_switching_flag)
+                
+                # --- FIX X11: Pausa di sicurezza prima di ricaricare MPV ---
+                def _delayed_play():
+                    self.mw.media_logic.play_now_sync(source, auto_play=True, pitch=pitch)
+                    self.mw.root.after(1500, self._reset_switching_flag)
+                
+                self.mw.root.after(150, _delayed_play)
 
         # --- PUNTO CRITICO: QUESTA RIGA DEVE ESSERCI E DEVE ESSERE ALLINEATA QUI! ---
         # Se manca questa riga, il popup non si apre.
@@ -140,9 +160,10 @@ class WindowActions:
     # MOTORE DI RIPRODUZIONE (SAFE PLAY)
     # ==========================================================
     def safe_play(self):
-        """Esegue il brano selezionato con protezione Ducking e supporto MIDI"""
+        """Esegue il brano selezionato attendendo che FFmpeg abbia finito di creare il Pitch"""
         sel = self.mw.tree.selection()
         if not sel:
+            from tkinter import messagebox
             messagebox.showinfo("Info", "Seleziona un brano dalla playlist.")
             return
 
@@ -151,24 +172,17 @@ class WindowActions:
         
         source = item.get("source", "")
         
-        # --- 🚀 INTEGRAZIONE MIDI (FLUIDSYNTH) ---
+        # --- 🚀 INTEGRAZIONE MIDI ---
         if source.lower().endswith(('.mid', '.midi', '.kar')):
             print(f"[PLAYLIST] Rilevato MIDI: {source}")
-            
-            # 1. Recupera il pitch
             pitch_val = int(item.get("pitch", 0))
-            
-            # 2. Chiama il NUOVO gestore centrale (che spegnerà MPV e avvierà FluidSynth)
             self.mw.play_file(source, singer_name=item.get("name"), pitch=pitch_val)
-            
-            # 3. Archiviazione e Pulizia Playlist (Come sempre)
             self._archive_item(item)
             self.mw.playlist_data.pop(idx)
             self.mw.refresh_tree()
             return
         # ----------------------------------------------------
 
-        # ... DA QUI IN GIÙ È IL VECCHIO CODICE PER MP3/VIDEO ...
         is_web = source.startswith("http")
         is_mkv = source.lower().endswith(".mkv")
         needs_converted = int(item.get("pitch", 0)) != 0 or is_web or is_mkv
@@ -176,13 +190,19 @@ class WindowActions:
         if needs_converted:
             if item.get("phase") != "DONE" or not item.get("path") or not os.path.exists(str(item.get("path"))):
                 status_msg = item.get("phase", "NON DEFINITO")
+                from tkinter import messagebox
                 messagebox.showwarning("Elaborazione", f"Il file ottimizzato AMD non è ancora pronto (Stato: {status_msg})")
                 return
 
         final_path = item.get("path") if item.get("path") else source
         
+        # --- FIX: REGISTRA LO STATO DELLA RADIO PRIMA DI AVVIARE L'MP4 DALLA PLAYLIST! ---
+        self.mw.stop_karaoke_video(is_new_play=True, is_midi=False)
+        
         self.mw._is_switching = True
-        self.safe_play_file(final_path, item.get("song", ""))
+        
+        # IL FILE HA GIA' IL PITCH DENTRO GRAZIE A FFMPEG, QUINDI CHIAMIAMO MPV CON PITCH 0!
+        self.mw.media_logic.play_now_sync(final_path, auto_play=True, pitch=0)
         
         # Archiviazione includendo il percorso del file elaborato per il salvataggio futuro
         self._archive_item(item)
@@ -193,9 +213,17 @@ class WindowActions:
 
     def safe_play_file(self, path, title):
         """Invia comando al motore MediaLogic"""
-        self.mw.media_logic.play_now_sync(path, auto_play=True)
-        if self.mw.lbl_status:
-            self.mw.lbl_status.config(text=f"ON AIR: {title}", fg="#00FF00")
+        # --- FIX: REGISTRA LO STATO DELLA RADIO ---
+        self.mw.stop_karaoke_video(is_new_play=True, is_midi=False)
+        
+        # --- FIX X11: Pausa di sicurezza ---
+        def _delayed_play():
+            self.mw.media_logic.play_now_sync(path, auto_play=True)
+            if self.mw.lbl_status:
+                self.mw.lbl_status.config(text=f"ON AIR: {title}", fg="#00FF00")
+                
+        self.mw.root.after(150, _delayed_play)
+
     # ==========================================================
     # ORDINE E SPOSTAMENTO (RIORDINAMENTO MANUALE)
     # ==========================================================
@@ -326,16 +354,28 @@ class WindowActions:
                 messagebox.showerror("Errore", f"Salvataggio fallito: {e}")
 
     def _restore_from_history(self, tree, win):
-        """Ripristina correttamente con source e pitch"""
+        """Ripristina usando il file locale se già scaricato/processato"""
         sel = tree.selection()
         if not sel: return
         idx = int(tree.item(sel[0], "tags")[0])
         it = self.mw.play_history[idx]
+        
+        # --- FIX: MEMORIA INTELLIGENTE ---
+        # Se abbiamo già scaricato e processato il file, usiamo quello locale!
+        final_source = it.get('source', '')
+        final_pitch = it.get('pitch', 0)
+        
+        processed = it.get('processed_path')
+        if processed and os.path.exists(str(processed)):
+            final_source = processed
+            final_pitch = 0  # Il pitch è già "stampato" dentro l'audio dell'MP4, non dobbiamo rifarlo!
+            print(f"[DIARIO] File già pronto trovato! Caricamento locale: {final_source}")
+            
         self.open_singer_popup(
-            initial_name=it['name'], 
-            initial_song=it['song'], 
-            initial_source=it['source'], 
-            initial_pitch=it['pitch']
+            initial_name=it.get('name', ''), 
+            initial_song=it.get('song', ''), 
+            initial_source=final_source, 
+            initial_pitch=final_pitch
         )
         win.destroy()
 

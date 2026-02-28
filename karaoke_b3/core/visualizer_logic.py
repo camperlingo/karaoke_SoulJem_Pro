@@ -3,56 +3,61 @@ import sys
 
 class Visualizer:
     def __init__(self):
-        # Stato: False = Logo/Immagine, True = Visualizer (Video Loop)
+        self.enabled = True # Abilitato di default per gestire le opzioni
         self.show_viz_video = False
         self.bg_image = None
         
-        # Compatibilità con la gui (alias di show_viz_video)
-        self.enabled = False 
+        # Preset leggeri (25 FPS) per non affaticare la CPU
+        self.presets = {
+            "default": "avectorscope=s=1280x720:mode=polar:draw=line:rc=255:gc=100:bc=0:rate=25",
+            "waves": "showwaves=s=1280x720:mode=line:colors=white:r=25",
+            "spectrum": "showspectrum=s=1280x720:mode=combined:color=fire:fps=25",
+        }
 
-        # --- FIX DEFINITIVO PERCORSI (EXE-COMPATIBILE) ---
+        # --- GESTIONE PERCORSI (Preservata dal tuo file) ---
         if getattr(sys, 'frozen', False):
-            # Se siamo dentro un EXE (cartella temporanea _MEIPASS)
             base_path = sys._MEIPASS
-            # In EXE onedir/onefile, 'assets' è alla radice di _MEIPASS
             self.assets_dir = os.path.join(base_path, "assets")
         else:
-            # Se siamo in sviluppo (Python normale)
             current_script_dir = os.path.dirname(os.path.abspath(__file__))
-            # Risaliamo alla root del progetto
             project_root = os.path.abspath(os.path.join(current_script_dir, "..", ".."))
             self.assets_dir = os.path.join(project_root, "assets")
 
-        # 4. Definisce i file finali
         self.logo_video = os.path.join(self.assets_dir, "logo_loop.mp4")
         self.viz_video = os.path.join(self.assets_dir, "visualizer_loop.mp4")
 
-        # DEBUG CRUCIALE: Stampa dove sta cercando i file
-        print(f"[VIZ INIT] Assets Dir: {self.assets_dir}")
-        print(f"[VIZ INIT] Logo Path: {self.logo_video}")
+    def _is_audio_only(self, path: str) -> bool:
+        if not path: return False
+        return path.lower().endswith((".mp3", ".wav", ".flac", ".m4a", ".wma", ".aac"))
+
+    # --- QUESTA È LA FUNZIONE CHE MANCAVA E CAUSAVA IL CRASH ---
+    def get_options(self, path: str, is_radio: bool = False, preset: str = "default"):
+        """
+        Genera le opzioni per MPV.
+        """
+        # Se è Radio o Audio Puro -> Attiva Visualizer o Logo
+        if is_radio or self._is_audio_only(path):
+            
+            # A. Visualizer (Onde sonore)
+            if self.show_viz_video:
+                filt = self.presets.get(preset, self.presets["default"])
+                lavfi = f"[aid1]asplit[ao][v];[v]{filt}[vo]"
+                return f'lavfi-complex="{lavfi}",force-window=yes'
+            
+            # B. Immagine Statica o Logo Video
+            else:
+                # Usa il logo loop se esiste, altrimenti niente
+                video_to_use = self.bg_image if self.bg_image else self.logo_video
+                if video_to_use and os.path.exists(video_to_use):
+                    # Trucco: carichiamo il video come traccia esterna
+                    path_esc = video_to_use.replace("'", "\\'")
+                    return f'external-file="{path_esc}",force-window=yes'
+            
+            return 'force-window=yes'
         
-        # Verifica esistenza fisica
-        if not os.path.exists(self.logo_video):
-            print(f"[VIZ ALARM] IL FILE LOGO NON ESISTE! Cercato in: {self.logo_video}")
+        # Se è un video normale, non facciamo nulla
+        return ''
 
     def toggle(self):
-        """Alterna tra Logo e Video Visualizer."""
         self.show_viz_video = not self.show_viz_video
-        self.enabled = self.show_viz_video # Tienili sincronizzati
         return self.show_viz_video
-
-    def get_current_video(self):
-        """Restituisce il percorso del video o dell'immagine da usare."""
-        
-        # 1. Se è attivo il Visualizer (Modalità "Discoteca")
-        if self.show_viz_video and os.path.exists(self.viz_video):
-            return self.viz_video
-        
-        # 2. Se c'è un'immagine di sfondo personalizzata (Logo Statico scelto da te)
-        if self.bg_image and os.path.exists(self.bg_image):
-            return self.bg_image
-        
-        # 3. Fallback standard sul video logo di default
-        # NOTA: Qui restituiamo il path anche se non esiste, 
-        # perché le funzioni chiamanti (player.py) ora sanno gestire i path EXE
-        return self.logo_video

@@ -1,56 +1,26 @@
-import subprocess
 import os
-import shutil
-import platform
-from karaoke_b3.core.logger import info
+import subprocess
 
 class BrowserController:
     def __init__(self):
-        # Su Windows usiamo una cartella locale nel profilo utente
-        self.profile = os.path.join(os.environ['LOCALAPPDATA'], "SoulJem_BrowserProfile")
         self.process = None
 
-    def _get_browser_executable(self):
-        """Trova Chrome o Edge su Windows."""
-        # Percorsi comuni Windows
-        paths = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"
-        ]
-        for p in paths:
-            if os.path.exists(p):
-                return p
-        return None
-
     def launch_video(self, url):
-        """STATO 2: Apre l'unica finestra video per OBS (Windows Safe)."""
-        self.close_video()
-        
-        exe = self._get_browser_executable()
-        if not exe:
-            info("[ERRORE] Nessun browser (Chrome/Edge) trovato!")
-            return
-
-        # Flag per Windows
-        flags = [
-            exe,
-            f"--user-data-dir={self.profile}",
-            "--new-window",
-            "--no-first-run",
-            "--app=" + url,
-            "--start-maximized",
-            "--force-renderer-accessibility" # Aiuta l'automazione su Windows
-        ]
-        
-        self.process = subprocess.Popen(flags)
-        info(f"[BROWSER] Video lanciato: {url}")
+        print(f"[BROWSER] Lancio URL: {url}")
+        # Su Linux usiamo Chromium o Firefox in modalità kiosk se possibile
+        try:
+            cmd = ["chromium-browser", "--kiosk", "--app=" + url, "--new-window"]
+            # Fallback se non trova chromium
+            if os.system("which chromium-browser > /dev/null") != 0:
+                cmd = ["xdg-open", url]
+            
+            subprocess.Popen(cmd, stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        except Exception as e:
+            print(f"[BROWSER ERROR] {e}")
 
     def close_video(self):
-        """Chiude il browser in modo sicuro su Windows."""
-        if self.process:
-            try:
-                self.process.terminate()
-            except: pass
-            self.process = None
+        print("[BROWSER] Chiusura browser richiesta")
+        try:
+            os.system("pkill -f chromium")
+            os.system("pkill -f chrome")
+        except: pass
